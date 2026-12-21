@@ -1,0 +1,339 @@
+	.file	"queue-threads_d.c"
+	.text
+	.section	.rodata
+	.align 8
+.LC0:
+	.string	"set_cpu: pthread_setaffinity failed for cpu %d: %s\n"
+.LC1:
+	.string	"set_cpu: set cpu %d\n"
+	.text
+	.type	set_cpu, @function
+set_cpu:
+.LFB6:
+	.cfi_startproc
+	pushq	%rbp
+	.cfi_def_cfa_offset 16
+	.cfi_offset 6, -16
+	movq	%rsp, %rbp
+	.cfi_def_cfa_register 6
+	subq	$176, %rsp
+	movl	%edi, -164(%rbp)
+	call	pthread_self@PLT
+	movq	%rax, -8(%rbp)
+	leaq	-160(%rbp), %rax
+	pxor	%xmm0, %xmm0
+	movaps	%xmm0, (%rax)
+	movaps	%xmm0, 16(%rax)
+	movaps	%xmm0, 32(%rax)
+	movaps	%xmm0, 48(%rax)
+	movaps	%xmm0, 64(%rax)
+	movaps	%xmm0, 80(%rax)
+	movaps	%xmm0, 96(%rax)
+	movaps	%xmm0, 112(%rax)
+	movl	-164(%rbp), %eax
+	cltq
+	movq	%rax, -16(%rbp)
+	cmpq	$1023, -16(%rbp)
+	ja	.L3
+	movq	-16(%rbp), %rax
+	shrq	$6, %rax
+	leaq	0(,%rax,8), %rdx
+	leaq	-160(%rbp), %rcx
+	addq	%rcx, %rdx
+	movq	(%rdx), %rdx
+	movq	-16(%rbp), %rcx
+	andl	$63, %ecx
+	movl	$1, %esi
+	salq	%cl, %rsi
+	movq	%rsi, %rcx
+	leaq	0(,%rax,8), %rsi
+	leaq	-160(%rbp), %rax
+	addq	%rsi, %rax
+	orq	%rcx, %rdx
+	movq	%rdx, (%rax)
+.L3:
+	leaq	-160(%rbp), %rdx
+	movq	-8(%rbp), %rax
+	movl	$128, %esi
+	movq	%rax, %rdi
+	call	pthread_setaffinity_np@PLT
+	movl	%eax, -20(%rbp)
+	cmpl	$0, -20(%rbp)
+	je	.L4
+	movl	-20(%rbp), %eax
+	movl	%eax, %edi
+	call	strerror@PLT
+	movq	%rax, %rdx
+	movl	-164(%rbp), %eax
+	leaq	.LC0(%rip), %rcx
+	movl	%eax, %esi
+	movq	%rcx, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+	jmp	.L1
+.L4:
+	movl	-164(%rbp), %eax
+	leaq	.LC1(%rip), %rdx
+	movl	%eax, %esi
+	movq	%rdx, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+.L1:
+	leave
+	.cfi_def_cfa 7, 8
+	ret
+	.cfi_endproc
+.LFE6:
+	.size	set_cpu, .-set_cpu
+	.section	.rodata
+.LC2:
+	.string	"reader [%d %d %d]\n"
+	.align 8
+.LC3:
+	.string	"\033[41mERROR: get value is %d but expected - %d\033[0m\n"
+	.text
+	.type	reader, @function
+reader:
+.LFB7:
+	.cfi_startproc
+	pushq	%rbp
+	.cfi_def_cfa_offset 16
+	.cfi_offset 6, -16
+	movq	%rsp, %rbp
+	.cfi_def_cfa_register 6
+	pushq	%r12
+	pushq	%rbx
+	subq	$48, %rsp
+	.cfi_offset 12, -24
+	.cfi_offset 3, -32
+	movq	%rdi, -56(%rbp)
+	movl	$0, -20(%rbp)
+	movq	-56(%rbp), %rax
+	movq	%rax, -32(%rbp)
+	call	gettid@PLT
+	movl	%eax, %r12d
+	call	getppid@PLT
+	movl	%eax, %ebx
+	call	getpid@PLT
+	movl	%eax, %esi
+	leaq	.LC2(%rip), %rax
+	movl	%r12d, %ecx
+	movl	%ebx, %edx
+	movq	%rax, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+	movl	$0, %edi
+	call	set_cpu
+.L11:
+	movl	$-1, -40(%rbp)
+	leaq	-40(%rbp), %rdx
+	movq	-32(%rbp), %rax
+	movq	%rdx, %rsi
+	movq	%rax, %rdi
+	call	queue_get@PLT
+	movl	%eax, -36(%rbp)
+	cmpl	$0, -36(%rbp)
+	je	.L12
+	movl	-40(%rbp), %eax
+	cmpl	%eax, -20(%rbp)
+	je	.L9
+	movl	-40(%rbp), %eax
+	movl	-20(%rbp), %edx
+	leaq	.LC3(%rip), %rcx
+	movl	%eax, %esi
+	movq	%rcx, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+.L9:
+	movl	-40(%rbp), %eax
+	addl	$1, %eax
+	movl	%eax, -20(%rbp)
+	jmp	.L11
+.L12:
+	nop
+	jmp	.L11
+	.cfi_endproc
+.LFE7:
+	.size	reader, .-reader
+	.section	.rodata
+.LC4:
+	.string	"writer [%d %d %d]\n"
+	.text
+	.type	writer, @function
+writer:
+.LFB8:
+	.cfi_startproc
+	pushq	%rbp
+	.cfi_def_cfa_offset 16
+	.cfi_offset 6, -16
+	movq	%rsp, %rbp
+	.cfi_def_cfa_register 6
+	pushq	%r12
+	pushq	%rbx
+	subq	$48, %rsp
+	.cfi_offset 12, -24
+	.cfi_offset 3, -32
+	movq	%rdi, -56(%rbp)
+	movl	$0, -20(%rbp)
+	movq	-56(%rbp), %rax
+	movq	%rax, -32(%rbp)
+	call	gettid@PLT
+	movl	%eax, %r12d
+	call	getppid@PLT
+	movl	%eax, %ebx
+	call	getpid@PLT
+	movl	%eax, %esi
+	leaq	.LC4(%rip), %rax
+	movl	%r12d, %ecx
+	movl	%ebx, %edx
+	movq	%rax, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+	movl	$2, %edi
+	call	set_cpu
+	movl	$0, -24(%rbp)
+.L16:
+	movl	-20(%rbp), %edx
+	movq	-32(%rbp), %rax
+	movl	%edx, %esi
+	movq	%rax, %rdi
+	call	queue_add@PLT
+	movl	%eax, -36(%rbp)
+	cmpl	$0, -36(%rbp)
+	je	.L17
+	addl	$1, -20(%rbp)
+	addl	$1, -24(%rbp)
+	movl	-24(%rbp), %edx
+	movslq	%edx, %rax
+	imulq	$1759218605, %rax, %rax
+	shrq	$32, %rax
+	sarl	$12, %eax
+	movl	%edx, %ecx
+	sarl	$31, %ecx
+	subl	%ecx, %eax
+	imull	$10000, %eax, %ecx
+	movl	%edx, %eax
+	subl	%ecx, %eax
+	testl	%eax, %eax
+	jne	.L16
+	movl	$1, %edi
+	call	usleep@PLT
+	jmp	.L16
+.L17:
+	nop
+	jmp	.L16
+	.cfi_endproc
+.LFE8:
+	.size	writer, .-writer
+	.section	.rodata
+.LC5:
+	.string	"main [%d %d %d]\n"
+	.align 8
+.LC6:
+	.string	"main: reader pthread_create() failed: %s\n"
+	.align 8
+.LC7:
+	.string	"main: writer pthread_create() failed: %s\n"
+	.text
+	.globl	main
+	.type	main, @function
+main:
+.LFB9:
+	.cfi_startproc
+	pushq	%rbp
+	.cfi_def_cfa_offset 16
+	.cfi_offset 6, -16
+	movq	%rsp, %rbp
+	.cfi_def_cfa_register 6
+	pushq	%r12
+	pushq	%rbx
+	subq	$32, %rsp
+	.cfi_offset 12, -24
+	.cfi_offset 3, -32
+	call	gettid@PLT
+	movl	%eax, %r12d
+	call	getppid@PLT
+	movl	%eax, %ebx
+	call	getpid@PLT
+	movl	%eax, %esi
+	leaq	.LC5(%rip), %rax
+	movl	%r12d, %ecx
+	movl	%ebx, %edx
+	movq	%rax, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+	movl	$1000000, %edi
+	call	queue_init@PLT
+	movq	%rax, -24(%rbp)
+	call	sched_yield@PLT
+	movq	-24(%rbp), %rdx
+	leaq	reader(%rip), %rsi
+	leaq	-40(%rbp), %rax
+	movq	%rdx, %rcx
+	movq	%rsi, %rdx
+	movl	$0, %esi
+	movq	%rax, %rdi
+	call	pthread_create@PLT
+	movl	%eax, -28(%rbp)
+	cmpl	$0, -28(%rbp)
+	je	.L19
+	movl	-28(%rbp), %eax
+	movl	%eax, %edi
+	call	strerror@PLT
+	movq	%rax, %rdx
+	leaq	.LC6(%rip), %rax
+	movq	%rdx, %rsi
+	movq	%rax, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+	movl	$-1, %eax
+	jmp	.L22
+.L19:
+	call	sched_yield@PLT
+	movq	-24(%rbp), %rdx
+	leaq	writer(%rip), %rsi
+	leaq	-48(%rbp), %rax
+	movq	%rdx, %rcx
+	movq	%rsi, %rdx
+	movl	$0, %esi
+	movq	%rax, %rdi
+	call	pthread_create@PLT
+	movl	%eax, -28(%rbp)
+	cmpl	$0, -28(%rbp)
+	je	.L21
+	movl	-28(%rbp), %eax
+	movl	%eax, %edi
+	call	strerror@PLT
+	movq	%rax, %rdx
+	leaq	.LC7(%rip), %rax
+	movq	%rdx, %rsi
+	movq	%rax, %rdi
+	movl	$0, %eax
+	call	printf@PLT
+	movl	$-1, %eax
+	jmp	.L22
+.L21:
+	movq	-40(%rbp), %rax
+	movl	$0, %esi
+	movq	%rax, %rdi
+	call	pthread_join@PLT
+	movq	-48(%rbp), %rax
+	movl	$0, %esi
+	movq	%rax, %rdi
+	call	pthread_join@PLT
+	movq	-24(%rbp), %rax
+	movq	%rax, %rdi
+	call	queue_destroy@PLT
+	movl	$0, %eax
+.L22:
+	addq	$32, %rsp
+	popq	%rbx
+	popq	%r12
+	popq	%rbp
+	.cfi_def_cfa 7, 8
+	ret
+	.cfi_endproc
+.LFE9:
+	.size	main, .-main
+	.ident	"GCC: (Debian 16.2.0-4) 16.2.0"
+	.section	.note.GNU-stack,"",@progbits

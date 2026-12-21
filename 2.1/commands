@@ -1,0 +1,3 @@
+gcc -g -fsanitize=thread queue-threads2.c queue.c -o queue-threads2 -lpthread
+
+run
