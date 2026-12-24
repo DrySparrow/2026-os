@@ -13,6 +13,17 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+enum {
+    DEFAULT_PORT = 80,
+    MAX_PORT = 65535,
+    DEFAULT_TIMEOUT_SEC = 15,
+    ACCEPT_POLL_TIMEOUT_USEC = 500000,
+    INITIAL_QUEUE_CAPACITY = 256
+};
+
+static const size_t DEFAULT_CHUNK_SIZE = 16384u;
+static const size_t DEFAULT_WORKER_COUNT = 16u;
+
 typedef struct {
     int port;
     size_t chunk_size;
@@ -59,18 +70,18 @@ static void close_listen_socket(void) {
 static void print_help(const char *prog) {
     printf("Usage: %s [options]\n"
            "  -h, --help            Show this help\n"
-           "  -p, --port PORT       Listen port (default: 80)\n"
-           "  -b, --chunk BYTES     Chunk size in bytes (default: 16384)\n"
-           "  -t, --timeout SEC     Socket timeout in seconds (default: 15)\n"
-           "  -w, --workers NUM     Worker threads in pool (default: 16)\n",
-           prog);
+           "  -p, --port PORT       Listen port (default: %d)\n"
+           "  -b, --chunk BYTES     Chunk size in bytes (default: %zu)\n"
+           "  -t, --timeout SEC     Socket timeout in seconds (default: %d)\n"
+           "  -w, --workers NUM     Worker threads in pool (default: %zu)\n",
+           prog, DEFAULT_PORT, DEFAULT_CHUNK_SIZE, DEFAULT_TIMEOUT_SEC, DEFAULT_WORKER_COUNT);
 }
 
 static int parse_args(int argc, char **argv, proxy_config_t *cfg) {
-    cfg->port = 80;
-    cfg->chunk_size = 16384u;
-    cfg->timeout_sec = 15;
-    cfg->worker_count = 16u;
+    cfg->port = DEFAULT_PORT;
+    cfg->chunk_size = DEFAULT_CHUNK_SIZE;
+    cfg->timeout_sec = DEFAULT_TIMEOUT_SEC;
+    cfg->worker_count = DEFAULT_WORKER_COUNT;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -92,7 +103,7 @@ static int parse_args(int argc, char **argv, proxy_config_t *cfg) {
             return -1;
         }
     }
-    if (cfg->port <= 0 || cfg->port > 65535 || cfg->chunk_size == 0 || cfg->timeout_sec <= 0) {
+    if (cfg->port <= 0 || cfg->port > MAX_PORT || cfg->chunk_size == 0 || cfg->timeout_sec <= 0) {
         fprintf(stderr, "Invalid arguments\n");
         return -1;
     }
@@ -119,28 +130,25 @@ static int setup_signals(void) {
 }
 
 static int create_listen_socket(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);	//IPv4, TCP, 0 - протокол по умолчанию для выбранного семейства и типа
     if (fd < 0) {
         perror("socket");
         return -1;
     }
 
     int opt = 1;
+    // уровень опций самого сокета, разрешает повторное использование локального адреса/порта
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct linger lg = { .l_onoff = 0, .l_linger = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-
-    struct timeval tv;
+    struct timeval tv;	//задаёт интервал времени
     tv.tv_sec = 0;
-    tv.tv_usec = 500000;
+    tv.tv_usec = ACCEPT_POLL_TIMEOUT_USEC;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);	//слушать входящие подключения на всех локальных сетевых интерфейсах
+    addr.sin_port = htons((uint16_t)port);		//номер порта, на котором будет слушать сокет
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
@@ -278,8 +286,10 @@ static void stop_workers(pthread_t *workers, size_t count, fd_queue_t *queue) {
 
 static void accept_loop(int listen_fd, fd_queue_t *queue) {
     while (g_running) {
-        int cli_fd = accept(listen_fd, NULL, NULL);
+        int cli_fd = accept(listen_fd, NULL, NULL);		//адрес клиента не сохраняется, нужен только дескриптор cli_fd
         if (cli_fd < 0) {
+			//EAGAIN / EWOULDBLOCK — сработал SO_RCVTIMEO; цикл продолжается, чтобы перепроверить g_running.
+			//EINTR — системный вызов прерван сигналом; тоже повторяем попытку.
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                 continue;
             }
@@ -288,7 +298,7 @@ static void accept_loop(int listen_fd, fd_queue_t *queue) {
             }
             break;
         }
-        if (queue_push(queue, cli_fd) != 0) {
+        if (queue_push(queue, cli_fd) != 0) {	//чтобы свободный рабочий поток забрал его и обслужил запрос.
             shutdown(cli_fd, SHUT_RDWR);
             close(cli_fd);
         }
@@ -307,11 +317,11 @@ static int run_proxy(const proxy_config_t *cfg) {
     if (listen_fd < 0) {
         return 1;
     }
-    pthread_mutex_lock(&g_listen_mtx);
+    pthread_mutex_lock(&g_listen_mtx);	//потокобезопасно защитить доступ к общему дескриптору слушающего сокета g_listen_fd
     g_listen_fd = listen_fd;
     pthread_mutex_unlock(&g_listen_mtx);
 
-    if (queue_init(&queue, 256) != 0) {
+    if (queue_init(&queue, INITIAL_QUEUE_CAPACITY) != 0) {
         close_listen_socket();
         return 1;
     }

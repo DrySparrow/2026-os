@@ -12,7 +12,19 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-//если за seconds секунд не получим ответа, то обработка текущего клиентского запроса завершится
+enum {
+    PORT_STR_CAP = 16,
+    ERROR_BODY_CAP = 256,
+    ERROR_HDR_CAP = 512,
+    MAX_CLIENT_HDR_BYTES = 65536,
+    MAX_RESPONSE_HDR_BYTES = 131072,
+    UPSTREAM_REQ_BUF_SIZE = 16384,
+    STATUS_LINE_CAP = 512,
+    RAW_HEADERS_CAP = 8192,
+    REWRITTEN_HEADERS_CAP = 8192,
+    OUT_HDR_CAP = 16384
+};
+
 static void set_socket_timeout(int fd, int seconds) {
     struct timeval tv;
     tv.tv_sec = seconds;
@@ -21,8 +33,6 @@ static void set_socket_timeout(int fd, int seconds) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-//гарантирует, что весь буфер buf длиной len байт будет записан
-//в сокет fd до конца, даже если один вызов send() отправит только часть данных.
 static int send_all(int fd, const void *buf, size_t len) {
     const unsigned char *p = (const unsigned char *)buf;
     size_t sent = 0;
@@ -40,33 +50,30 @@ static int send_all(int fd, const void *buf, size_t len) {
 }
 
 static int connect_upstream(const char *host, int port, int timeout_sec) {
-    char port_str[16];	//буфер-строка с номером порта
-    //записывает число port в строку port_str
-    snprintf(port_str, sizeof(port_str), "%d", port);
+    char port_str[PORT_STR_CAP];
+    snprintf(port_str, sizeof(port_str), "%d", port);	//переводим int port в строку
 
-    struct addrinfo hints;
+    struct addrinfo hints;		//задаём IPv4 TCP
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res = NULL;
-    //переводит доменное имя host или port_str в список готовых адресов (struct addrinfo)
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {	//если функция вернула не 0, но res = NULL
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {	//DNS запрос аполняет связный список res
         return -1;
     }
 
     int fd = -1;
     for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
-		//сокет создаётся в kernel space, туда прилетают полученные байты с сервера
-        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);	//возвращает целое число (номер дескриптора)
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) {
             continue;
         }
         set_socket_timeout(fd, timeout_sec);
         if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
-            break;
+            break;		//при успехе оставляет открытый fd
         }
-        close(fd);
+        close(fd);		//при неудаче закрывает его
         fd = -1;
     }
     freeaddrinfo(res);
@@ -74,9 +81,9 @@ static int connect_upstream(const char *host, int port, int timeout_sec) {
 }
 
 static void send_error_response(int fd, int code, const char *msg) {
-    char body[256];
+    char body[ERROR_BODY_CAP];
     int blen = snprintf(body, sizeof(body), "%d %s\r\n", code, msg);
-    char hdr[512];
+    char hdr[ERROR_HDR_CAP];
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.0 %d %s\r\n"
                         "Content-Type: text/plain\r\n"
@@ -87,27 +94,34 @@ static void send_error_response(int fd, int code, const char *msg) {
     send_all(fd, body, (size_t)blen);
 }
 
-static int read_until_headers_end(int fd, char **out_buf, size_t *out_len) {
-    size_t cap = 4096;
-    size_t len = 0;		//длина ответа
-    char *buf = malloc(cap);	//буфер для байтов ответа
+static const char *find_header_end(const char *buf, size_t *out_sep_len) {
+    const char *end = strstr(buf, "\r\n\r\n");
+    if (end) {
+        *out_sep_len = 4;
+        return end;
+    }
+    end = strstr(buf, "\n\n");
+    if (end) {
+        *out_sep_len = 2;
+        return end;
+    }
+    *out_sep_len = 0;
+    return NULL;
+}
+
+//читает заголовки ответа от up_fd
+static int read_headers_bounded(int fd, size_t max_bytes, char **out_buf, size_t *out_len,
+                                const char **out_hdr_end, size_t *out_sep_len) {
+    char *buf = malloc(max_bytes + 1);
     if (!buf) {
         return -1;
     }
-    while (len < 65536) {
-        if (len + 1024 >= cap) {
-            cap *= 2;
-            char *grown = realloc(buf, cap);
-            if (!grown) {
-                free(buf);
-                return -1;
-            }
-            buf = grown;
-        }
-        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);	//знаковый целочисленный тип
-        // n > 0 сколько байт прочитано за этот вызов
-        // n == 0 противоположная сторона корректно закрыла соединение
-        // n < 0 произошла ошибка чтения
+    size_t len = 0;
+    const char *hdr_end = NULL;
+    size_t sep_len = 0;
+
+    while (len < max_bytes) {
+        ssize_t n = recv(fd, buf + len, max_bytes - len, 0); 	//принимаем в buf со смещения len, максимум max_bytes - len байт.
         if (n <= 0) {
             if (n < 0 && errno == EINTR) {
                 continue;
@@ -116,136 +130,101 @@ static int read_until_headers_end(int fd, char **out_buf, size_t *out_len) {
         }
         len += (size_t)n;
         buf[len] = '\0';
-        //Проверяем, пришёл ли уже конец блока HTTP-заголовков в буфере buf 
-        //после чего начинаются данные тела сообщения
-        if (strstr(buf, "\r\n\r\n") || strstr(buf, "\n\n")) {
+        hdr_end = find_header_end(buf, &sep_len);
+        if (hdr_end) {
             break;
         }
     }
+
     *out_buf = buf;
     *out_len = len;
+    if (out_hdr_end) {
+        *out_hdr_end = hdr_end;
+    }
+    if (out_sep_len) {
+        *out_sep_len = sep_len;
+    }
     return len > 0 ? 0 : -1;
 }
 
-static void forward_upstream_response(int client_fd, int up_fd, size_t chunk_size) {
-    size_t cap = 8192;
-    size_t len = 0;
-    //пользовательский буфер для чтения из up_fd
-    char *buf = malloc(cap);
-    if (!buf) {
+static int read_until_headers_end(int fd, char **out_buf, size_t *out_len) {
+    return read_headers_bounded(fd, MAX_CLIENT_HDR_BYTES, out_buf, out_len, NULL, NULL);
+}
+
+static void extract_status_and_headers(const char *hdr_block, size_t hdr_total,
+                                       char *status_line, size_t status_cap,
+                                       char *raw_headers, size_t raw_cap) {
+    char *hcopy = malloc(hdr_total + 1);
+    if (!hcopy) {
+        snprintf(status_line, status_cap, "HTTP/1.0 200 OK");
+        raw_headers[0] = '\0';
         return;
     }
+    memcpy(hcopy, hdr_block, hdr_total);
+    hcopy[hdr_total] = '\0';
 
-    char *hdr_end = NULL;
-    size_t sep_len = 0;
-    while (len < 131072) {
-        if (len + 2048 >= cap) {
-            cap *= 2;
-            char *grown = realloc(buf, cap);
-            if (!grown) {
-                free(buf);
-                return;
-            }
-            buf = grown;
+    char *first_nl = strchr(hcopy, '\n');
+    if (first_nl) {
+        *first_nl = '\0';
+        snprintf(status_line, status_cap, "%s", hcopy);
+        size_t slen = strlen(status_line);
+        if (slen > 0 && status_line[slen - 1] == '\r') {
+            status_line[slen - 1] = '\0';
         }
-        //читает входящие данные из буфера приёма сокета в памяти ядра в наш буфер buf начиная со смещения len
-        ssize_t n = recv(up_fd, buf + len, cap - len - 1, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        len += (size_t)n;
-        buf[len] = '\0';
-        hdr_end = strstr(buf, "\r\n\r\n");
-        if (hdr_end) {
-            sep_len = 4;
-            break;
-        }
-        hdr_end = strstr(buf, "\n\n");
-        if (hdr_end) {
-            sep_len = 2;
-            break;
-        }
-    }
-
-    if (len == 0) {
-        free(buf);
-        return;
-    }
-	
-	//проверяется, найден ли конец блока HTTP-заголовков в буфере
-    if (hdr_end) {		//"\r\n\r\n" или "\n\n"
-        size_t hdr_total = (size_t)(hdr_end - buf);
-        size_t body_start = hdr_total + sep_len;
-        char status_line[512];
-        char raw_headers[8192];
-        char rewritten[8192];
-
-        char *hcopy = malloc(hdr_total + 1);
-        if (hcopy) {
-            memcpy(hcopy, buf, hdr_total);
-            hcopy[hdr_total] = '\0';
-            char *first_nl = strchr(hcopy, '\n');
-            if (first_nl) {
-                *first_nl = '\0';
-                snprintf(status_line, sizeof(status_line), "%s", hcopy);
-                size_t slen = strlen(status_line);
-                if (slen > 0 && status_line[slen - 1] == '\r') {
-                    status_line[slen - 1] = '\0';
-                }
-                snprintf(raw_headers, sizeof(raw_headers), "%s", first_nl + 1);
-            } else {
-                snprintf(status_line, sizeof(status_line), "%s", hcopy);
-                raw_headers[0] = '\0';
-            }
-            free(hcopy);
-        } else {
-            snprintf(status_line, sizeof(status_line), "HTTP/1.0 200 OK");
-            raw_headers[0] = '\0';
-        }
-
-        int code = parse_status_code(status_line);
-        const char *reason = strchr(status_line, ' ');
-        if (reason) {
-            reason++;
-            const char *r2 = strchr(reason, ' ');
-            snprintf(status_line, sizeof(status_line), "HTTP/1.0 %d %s", code, r2 ? r2 + 1 : "OK");
-        } else {
-            snprintf(status_line, sizeof(status_line), "HTTP/1.0 %d", code);
-        }
-
-        rewrite_response_headers(raw_headers, rewritten, sizeof(rewritten));
-        char out_hdr[16384];
-        int hlen = snprintf(out_hdr, sizeof(out_hdr), "%s\r\n%s", status_line, rewritten);
-        if (send_all(client_fd, out_hdr, (size_t)hlen) < 0) {
-            free(buf);
-            return;
-        }
-
-        if (body_start < len) {
-            if (send_all(client_fd, buf + body_start, len - body_start) < 0) {
-                free(buf);
-                return;
-            }
-        }
+        snprintf(raw_headers, raw_cap, "%s", first_nl + 1);
     } else {
-        if (send_all(client_fd, buf, len) < 0) {
-            free(buf);
-            return;
-        }
+        snprintf(status_line, status_cap, "%s", hcopy);
+        raw_headers[0] = '\0';
     }
+    free(hcopy);
+}
 
-    free(buf);
+static void normalize_status_line(char *status_line, size_t cap) {
+    int code = parse_status_code(status_line);
+    const char *reason = strchr(status_line, ' ');
+    if (reason) {
+        reason++;
+        const char *r2 = strchr(reason, ' ');
+        snprintf(status_line, cap, "HTTP/1.0 %d %s", code, r2 ? r2 + 1 : "OK");
+    } else {
+        snprintf(status_line, cap, "HTTP/1.0 %d", code);
+    }
+}
 
-    unsigned char *chunk_buf = malloc(chunk_size);
+static int send_rewritten_response_headers(int client_fd, const char *buf, size_t len,
+                                           const char *hdr_end, size_t sep_len) {
+    size_t hdr_total = (size_t)(hdr_end - buf);
+    size_t body_start = hdr_total + sep_len;
+
+    char status_line[STATUS_LINE_CAP];
+    char raw_headers[RAW_HEADERS_CAP];
+    char rewritten[REWRITTEN_HEADERS_CAP];
+
+    extract_status_and_headers(buf, hdr_total, status_line, sizeof(status_line),
+                               raw_headers, sizeof(raw_headers));
+    normalize_status_line(status_line, sizeof(status_line));
+
+	//преобразование полученных заголовков
+    rewrite_response_headers(raw_headers, rewritten, sizeof(rewritten));
+    char out_hdr[OUT_HDR_CAP];
+    int hlen = snprintf(out_hdr, sizeof(out_hdr), "%s\r\n%s", status_line, rewritten);
+    if (send_all(client_fd, out_hdr, (size_t)hlen) < 0) {
+        return -1;
+    }
+    if (body_start < len && send_all(client_fd, buf + body_start, len - body_start) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void stream_socket_body(int client_fd, int up_fd, size_t chunk_size) {
+    unsigned char *chunk_buf = malloc(chunk_size);	//временный буфер под один блок данных
     if (!chunk_buf) {
         return;
     }
 
     while (1) {
-        ssize_t n = recv(up_fd, chunk_buf, chunk_size, 0);
+        ssize_t n = recv(up_fd, chunk_buf, chunk_size, 0);	//забираем по chunk_size байт из up_fd
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -255,7 +234,7 @@ static void forward_upstream_response(int client_fd, int up_fd, size_t chunk_siz
         if (n == 0) {
             break;
         }
-        if (send_all(client_fd, chunk_buf, (size_t)n) < 0) {
+        if (send_all(client_fd, chunk_buf, (size_t)n) < 0) {	//Пересылка клиенту client_fd, ssize_t n может быть -1
             break;
         }
     }
@@ -263,8 +242,33 @@ static void forward_upstream_response(int client_fd, int up_fd, size_t chunk_siz
     free(chunk_buf);
 }
 
+static void forward_upstream_response(int client_fd, int up_fd, size_t chunk_size) {
+    char *buf = NULL;
+    size_t len = 0;
+    const char *hdr_end = NULL;
+    size_t sep_len = 0;
+
+    if (read_headers_bounded(up_fd, MAX_RESPONSE_HDR_BYTES, &buf, &len, &hdr_end, &sep_len) < 0) {
+        free(buf);
+        return;
+    }
+
+    int hdr_ok = 0;
+    if (hdr_end) {
+		//отправляем клиенту исправленные заголовки
+        hdr_ok = send_rewritten_response_headers(client_fd, buf, len, hdr_end, sep_len) == 0;
+    } else {
+        hdr_ok = send_all(client_fd, buf, len) == 0;
+    }
+    free(buf);
+
+    if (hdr_ok) {
+        stream_socket_body(client_fd, up_fd, chunk_size);
+    }
+}
+
 void handle_single_client(int client_fd, size_t chunk_size, int timeout_sec) {
-    set_socket_timeout(client_fd, timeout_sec);
+    set_socket_timeout(client_fd, timeout_sec);		//Таймаут приёма (SO_RCVTIMEO) и отправки (SO_SNDTIMEO)
 
     char *raw_req = NULL;
     size_t raw_len = 0;
@@ -275,7 +279,7 @@ void handle_single_client(int client_fd, size_t chunk_size, int timeout_sec) {
     }
 
     parsed_request_t req;
-    if (parse_http_request(raw_req, raw_len, &req) < 0) {
+    if (parse_http_request(raw_req, raw_len, &req) < 0) {	//От клиента (client_fd)
         free(raw_req);
         send_error_response(client_fd, 400, "Bad Request");
         close(client_fd);
@@ -283,18 +287,18 @@ void handle_single_client(int client_fd, size_t chunk_size, int timeout_sec) {
     }
     free(raw_req);
 
-    if (strcmp(req.method, "GET") != 0) {
+    if (strcmp(req.method, "GET") != 0) {		//клиент должен отправить GET запрос
         send_error_response(client_fd, 501, "Not Implemented");
         close(client_fd);
         return;
     }
 
-    char *up_req = malloc(16384);
+    char *up_req = malloc(UPSTREAM_REQ_BUF_SIZE);	//parsed_request_t
     if (!up_req) {
         close(client_fd);
         return;
     }
-    size_t up_len = build_http10_request(&req, up_req, 16384);
+    size_t up_len = build_http10_request(&req, up_req, UPSTREAM_REQ_BUF_SIZE);
 
     int up_fd = connect_upstream(req.host, req.port, timeout_sec);
     if (up_fd < 0) {
@@ -303,7 +307,8 @@ void handle_single_client(int client_fd, size_t chunk_size, int timeout_sec) {
         close(client_fd);
         return;
     }
-
+	
+	//Посылаем на up_fd готовый HTTP/1.0-запрос из буфера up_req длиной up_len байт
     if (send_all(up_fd, up_req, up_len) == 0) {
         forward_upstream_response(client_fd, up_fd, chunk_size);
     }
